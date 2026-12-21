@@ -69,8 +69,10 @@ public class scr_PLAYER : MonoBehaviour
     public bool is_zip_grip_hands = true;
     [Tooltip("Час (сек), за який тіло плавно підтягується так, щоб обрана точка кріплення опинилась на тросі.")]
     public float zip_attach_time = 0.15f;
-    [Tooltip("Швидкість обертання тіла навколо троса (A/D), градусів/сек. Кут вільний (360°) і лишається після відпускання клавіші.")]
+    [Tooltip("Швидкість обертання тіла навколо троса (A/D), градусів/сек. Кут лишається після відпускання клавіші.")]
     public float zip_roll_speed = 120f;
+    [Tooltip("Максимальний кут обертання навколо троса В КОЖЕН БІК від вихідного положення (тіло висить/стоїть рівно), градусів. 50 = від -50 до +50. 0 = обертання вимкнено. 180 = можна повернутись догори ногами.")]
+    public float zip_roll_limit = 50f;
     [Tooltip("A = проти годинникової, D = за годинниковою, якщо дивитись по ходу руху (зі спини). true = навпаки.")]
     public bool is_zip_roll_inverted = false;
     [Tooltip("Якщо тіло не може дістатись потрібної точки на тросі далі, ніж на цю відстань (перешкода: стіна, стеля, земля) - гравець відпускає трос.")]
@@ -84,6 +86,27 @@ public class scr_PLAYER : MonoBehaviour
     private float zip_roll_angle = 0f;   // кут обертання навколо троса, градуси
     private float zip_yaw = 0f;          // напрямок тіла (за ходом руху або за камерою в шутері)
     private float zip_attach_timer = 0f;
+
+    [Header("ОРБ (ORB)")]
+    [Tooltip("Час (сек), за який гравець плавно підтягується до центру орба. Сила, таймаут і пауза налаштовуються на самому орбі (scr_ORB).")]
+    public float orb_attach_time = 0.15f;
+    [Tooltip("Pivot-орб: швидкість, з якою тіло вирівнюється за напрямком камери (градусів/сек). Напрямок тіла = напрямок запуску.")]
+    public float orb_pivot_turn_speed = 720f;
+    [Tooltip("Довжина лінії, що показує напрямок запуску, поки гравець в орбі (юнітів).")]
+    public float orb_aim_line_length = 6f;
+    [Tooltip("Товщина лінії напрямку запуску.")]
+    public float orb_aim_line_width = 0.08f;
+    [Tooltip("Колір лінії напрямку запуску (до кінця лінії стає прозорішою).")]
+    public Color orb_aim_line_color = Color.yellow;
+
+    private LineRenderer orb_aim_line;
+
+    private bool is_in_orb = false;
+    public bool Is_in_orb => is_in_orb;
+    private scr_ORB orb_current;
+    private float orb_timer = 0f;         // скільки ще гравець може лишатись в орбі
+    private float orb_attach_timer = 0f;  // залишок часу підтягування до центру
+    private Vector3 camera_look_dir = Vector3.forward; // напрямок погляду камери (для Pivot-орба), задає scr_CAMERA
 
     [Header("СТРИБОК")]
     public float jump_force = 5f;
@@ -175,7 +198,7 @@ public class scr_PLAYER : MonoBehaviour
     void Update()
     {
         // На тросі перевірку землі пропускаємо (тіло обертається, точка перевірки "гуляє").
-        if (!is_on_zipline) fn_check_grounded();
+        if (!is_on_zipline && !is_in_orb) fn_check_grounded();
 
         if (wall_reattach_timer > 0f) wall_reattach_timer -= Time.deltaTime;
         if (is_on_wall) fn_update_wall_contact();
@@ -194,8 +217,14 @@ public class scr_PLAYER : MonoBehaviour
         // мають працювати навіть під час діалогу. Сам ввід блокується всередині.
         fn_movement();
 
+        // Захоплення орбом: капсула торкається сфери (орб має пріоритет над тросом і стіною).
+        if (!is_in_orb && !scr_GAME_MANAGER.is_move_locked && !is_dead)
+        {
+            fn_try_capture_orb();
+        }
+
         // Зачеплення за трос: капсула торкається кривої.
-        if (!is_on_zipline && !is_on_wall && !scr_GAME_MANAGER.is_move_locked && !is_dead)
+        if (!is_on_zipline && !is_on_wall && !is_in_orb && !scr_GAME_MANAGER.is_move_locked && !is_dead)
         {
             fn_try_grab_zipline();
         }
@@ -267,6 +296,12 @@ public class scr_PLAYER : MonoBehaviour
         camera_yaw = yaw;
     }
 
+    // Напрямок погляду камери (з нахилом) - потрібен Pivot-орбу. Викликає scr_CAMERA щокадру.
+    public void fn_set_camera_look_direction(Vector3 direction)
+    {
+        camera_look_dir = direction;
+    }
+
     public void fn_set_target_yaw(float yaw)
     {
         target_yaw = yaw;
@@ -308,6 +343,13 @@ public class scr_PLAYER : MonoBehaviour
         if (is_on_zipline)
         {
             fn_zipline_movement();
+            return;
+        }
+
+        // В орбі: гравець завмирає в центрі й чекає пробіл (запуск) або таймаут.
+        if (is_in_orb)
+        {
+            fn_orb_movement();
             return;
         }
 
@@ -594,6 +636,14 @@ public class scr_PLAYER : MonoBehaviour
     {
         if (!Keyboard.current.spaceKey.wasPressedThisFrame) return;
 
+        // В орбі пробіл запускає гравця.
+        if (is_in_orb)
+        {
+            fn_launch_from_orb();
+            last_jump_press_time = Time.time;
+            return;
+        }
+
         // На тросі стрибок = зіскок (без інерції).
         if (is_on_zipline)
         {
@@ -642,6 +692,7 @@ public class scr_PLAYER : MonoBehaviour
     {
         if (is_on_wall) return;
         if (is_on_zipline) return;
+        if (is_in_orb) return;
         if (wall_reattach_timer > 0f) return;
         if (scr_GAME_MANAGER.is_move_locked) return;
         if (is_dead) return;
@@ -892,11 +943,12 @@ public class scr_PLAYER : MonoBehaviour
         if (is_input_allowed)
         {
             float roll_input = 0f;
-            if (Keyboard.current.dKey.isPressed) roll_input += 1f; // проти годинникової (дивимось по ходу руху)
-            if (Keyboard.current.aKey.isPressed) roll_input -= 1f; // за годинниковою
+            if (Keyboard.current.aKey.isPressed) roll_input += 1f; // проти годинникової (дивимось по ходу руху)
+            if (Keyboard.current.dKey.isPressed) roll_input -= 1f; // за годинниковою
 
             float invert = is_zip_roll_inverted ? -1f : 1f;
-            zip_roll_angle = Mathf.Repeat(zip_roll_angle + roll_input * invert * zip_roll_speed * Time.deltaTime, 360f);
+            float roll_limit = Mathf.Max(zip_roll_limit, 0f);
+            zip_roll_angle = Mathf.Clamp(zip_roll_angle + roll_input * invert * zip_roll_speed * Time.deltaTime, -roll_limit, roll_limit);
         }
 
         // Рух вздовж троса з постійною швидкістю.
@@ -961,6 +1013,203 @@ public class scr_PLAYER : MonoBehaviour
         }
     }
 
+    ///////////////////// 🔸 ОРБ (ORB) 🔸 /////////////////////
+    // Відстань від точки до відрізка (осі капсули).
+    private static float fn_distance_point_to_segment(Vector3 point, Vector3 a, Vector3 b)
+    {
+        Vector3 ab = b - a;
+        float length_sqr = ab.sqrMagnitude;
+        float t = length_sqr > 0.000001f ? Mathf.Clamp01(Vector3.Dot(point - a, ab) / length_sqr) : 0f;
+        return Vector3.Distance(point, a + ab * t);
+    }
+
+    // Захоплення: вісь капсули ближче до центру орба, ніж (радіус орба + радіус капсули).
+    private void fn_try_capture_orb()
+    {
+        if (scr_ORB.all_orbs.Count == 0) return;
+
+        Vector3 center = transform.TransformPoint(controller.center);
+        float half = Mathf.Max(controller.height * 0.5f - controller.radius, 0f);
+        Vector3 axis_top = center + Vector3.up * half;
+        Vector3 axis_bottom = center - Vector3.up * half;
+
+        scr_ORB best_orb = null;
+        float best_distance = float.MaxValue;
+
+        foreach (scr_ORB orb in scr_ORB.all_orbs)
+        {
+            if (orb == null || !orb.fn_can_capture()) continue;
+
+            float distance = fn_distance_point_to_segment(orb.fn_get_center(), axis_top, axis_bottom);
+            float reach = orb.fn_get_radius() + controller.radius;
+
+            if (distance <= reach && distance < best_distance)
+            {
+                best_orb = orb;
+                best_distance = distance;
+            }
+        }
+
+        if (best_orb != null) fn_attach_to_orb(best_orb);
+    }
+
+    private void fn_attach_to_orb(scr_ORB orb)
+    {
+        // З якого б стану не прийшли (земля, повітря, стіна, трос) - решту скидаємо.
+        fn_detach_from_wall();
+        fn_detach_from_zipline();
+        fn_deactivate_super_sprint(false);
+        fn_end_air_dash();
+
+        is_in_orb = true;
+        orb_current = orb;
+        orb_timer = orb.timeout;
+        orb_attach_timer = orb_attach_time;
+
+        vertical_velocity = 0f;
+        inherited_velocity = Vector3.zero;
+        super_sprint_inertia = Vector3.zero;
+
+        is_grounded = false;
+        ungrounded_frame_count = ungrounded_frame_threshold;
+    }
+
+    private void fn_exit_orb_state()
+    {
+        is_in_orb = false;
+        orb_current = null;
+    }
+
+    private void fn_orb_movement()
+    {
+        if (orb_current == null)
+        {
+            fn_exit_orb_state();
+            return;
+        }
+
+        // Таймаут: гравець не запустився - випадає без запуску.
+        orb_timer -= Time.deltaTime;
+        if (orb_timer <= 0f)
+        {
+            orb_current.fn_start_reload();
+            fn_exit_orb_upright(transform.forward);
+            vertical_velocity = 0f;
+            return;
+        }
+
+        // 1) Орієнтація тіла.
+        if (orb_current.orb_type == scr_ORB.OrbType.Pivot)
+        {
+            // Pivot: тіло вирівнюється за напрямком камери (з нахилом вгору/вниз).
+            // Цей напрямок тіла і є напрямком запуску.
+            Vector3 look = camera_look_dir.sqrMagnitude > 0.0001f ? camera_look_dir.normalized : transform.forward;
+            Vector3 up_hint = Mathf.Abs(look.y) > 0.999f ? Vector3.forward : Vector3.up;
+            Quaternion aim_rotation = Quaternion.LookRotation(look, up_hint);
+            transform.rotation = Quaternion.RotateTowards(transform.rotation, aim_rotation, orb_pivot_turn_speed * Time.deltaTime);
+        }
+        else
+        {
+            // Launch: тіло дивиться в бік запуску (по горизонталі).
+            Vector3 face_dir = orb_current.fn_get_launch_direction(transform.forward);
+            face_dir.y = 0f;
+            fn_apply_rotation(face_dir, face_dir.sqrMagnitude > 0.0001f);
+        }
+
+        // 2) Плавно підтягуємо так, щоб ЦЕНТР капсули опинився в центрі орба.
+        Vector3 target_position = orb_current.fn_get_center() - transform.rotation * controller.center;
+        float blend = orb_attach_timer > 0f ? Mathf.Clamp01(Time.deltaTime / orb_attach_timer) : 1f;
+        if (orb_attach_timer > 0f) orb_attach_timer -= Time.deltaTime;
+
+        // Завмираємо: без гравітації та ходьби (камера і шутер працюють).
+        vertical_velocity = 0f;
+        current_horizontal_speed = 0f;
+        local_velocity_x = 0f;
+        local_velocity_z = 0f;
+        last_move_dir = Vector3.zero;
+
+        Vector3 desired_position = Vector3.Lerp(transform.position, target_position, blend);
+        controller.Move(desired_position - transform.position);
+
+        // 3) Лінія, що показує, куди буде вистрілено гравця.
+        fn_update_orb_aim_line(orb_current.fn_get_center(), orb_current.fn_get_launch_direction(transform.forward));
+    }
+
+    // Запуск за пробілом: імпульс швидкості power у напрямку орба (Launch - вісь орба,
+    // Pivot - напрямок тіла). Далі діє гравітація, горизонтальна частина лишається
+    // інерцією (згасає як після відскоку від стіни).
+    private void fn_launch_from_orb()
+    {
+        if (orb_current == null)
+        {
+            fn_exit_orb_state();
+            return;
+        }
+
+        Vector3 launch_direction = orb_current.fn_get_launch_direction(transform.forward);
+        Vector3 launch_velocity = launch_direction * Mathf.Max(orb_current.power, 0f);
+
+        orb_current.fn_start_reload();
+        fn_exit_orb_upright(launch_direction);
+
+        vertical_velocity = launch_velocity.y;
+        inherited_velocity = new Vector3(launch_velocity.x, 0f, launch_velocity.z);
+
+        // Подвійний стрибок і ривок після запуску доступні.
+        is_double_jump_ready = true;
+        is_time_limited_double_jump = false;
+    }
+
+    // Вихід з орба: тіло знову рівно (лише поворот за курсом), позиція не "стрибає".
+    private void fn_exit_orb_upright(Vector3 heading)
+    {
+        if (!is_in_orb) return;
+
+        fn_hide_orb_aim_line();
+
+        Vector3 center_before = transform.TransformPoint(controller.center);
+
+        Vector3 flat = new Vector3(heading.x, 0f, heading.z);
+        float yaw = flat.sqrMagnitude > 0.0001f ? Mathf.Atan2(flat.x, flat.z) * Mathf.Rad2Deg : camera_yaw;
+        transform.rotation = Quaternion.Euler(0f, yaw, 0f);
+
+        Vector3 center_after = transform.TransformPoint(controller.center);
+        controller.Move(center_before - center_after);
+
+        fn_exit_orb_state();
+    }
+
+    // Проста лінія (LineRenderer, створюється кодом, як трасер зброї) від центру орба в бік запуску.
+    private void fn_update_orb_aim_line(Vector3 origin, Vector3 direction)
+    {
+        if (orb_aim_line == null)
+        {
+            GameObject line_object = new GameObject("OrbAimLine");
+            line_object.transform.SetParent(transform, false);
+
+            orb_aim_line = line_object.AddComponent<LineRenderer>();
+            orb_aim_line.material = new Material(Shader.Find("Sprites/Default"));
+            orb_aim_line.positionCount = 2;
+            orb_aim_line.useWorldSpace = true;
+            orb_aim_line.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        }
+
+        Color end_color = new Color(orb_aim_line_color.r, orb_aim_line_color.g, orb_aim_line_color.b, 0.25f * orb_aim_line_color.a);
+
+        orb_aim_line.startWidth = orb_aim_line_width;
+        orb_aim_line.endWidth = orb_aim_line_width;
+        orb_aim_line.startColor = orb_aim_line_color;
+        orb_aim_line.endColor = end_color;
+        orb_aim_line.SetPosition(0, origin);
+        orb_aim_line.SetPosition(1, origin + direction.normalized * orb_aim_line_length);
+        orb_aim_line.enabled = true;
+    }
+
+    private void fn_hide_orb_aim_line()
+    {
+        if (orb_aim_line != null) orb_aim_line.enabled = false;
+    }
+
     ///////////////////// 🔸 CHECKPOINT 🔸 /////////////////////
     public void fn_set_checkpoint(Vector3 position)
     {
@@ -977,6 +1226,7 @@ public class scr_PLAYER : MonoBehaviour
         // Скидаємо стан стіни і троса, щоб після респавну гравець не лишився "приклеєним".
         fn_detach_from_wall();
         fn_detach_from_zipline();
+        fn_exit_orb_upright(Vector3.zero);
         wall_reattach_timer = 0f;
         fn_reset_movement_states();
 
